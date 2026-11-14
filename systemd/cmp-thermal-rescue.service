@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[Unit]
+Description=Retry automatic or full-speed recovery of four CMP fans
+After=cmp-thermal.service
+
+[Service]
+Type=simple
+User=root
+RuntimeDirectory=cmp-thermal
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/sbin/cmp-thermal --rescue
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=60

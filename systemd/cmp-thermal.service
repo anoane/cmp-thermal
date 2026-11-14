@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[Unit]
+Description=Four CMP 170HX thermal control and busy clock pin
+After=gpu-power-caps.service gen2.service
+Before=anemone.service
+OnFailure=cmp-thermal-rescue.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=notify
+User=root
+WorkingDirectory=/var/lib/cmp-thermal
+RuntimeDirectory=cmp-thermal
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/sbin/cmp-thermal /etc/cmp-thermal/thermal.conf /etc/cmp-thermal/mapping.conf --apply
+ExecStopPost=/usr/local/sbin/cmp-thermal --rescue 3
+WatchdogSec=6
+WatchdogSignal=SIGKILL
+TimeoutStartSec=30
+TimeoutStopSec=60
+KillMode=control-group
+Restart=on-failure
+RestartSec=30
+UMask=0022
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

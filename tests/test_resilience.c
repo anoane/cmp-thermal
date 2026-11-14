@@ -551,6 +551,36 @@ int main(int argc, char **argv)
 	urgent_rescue = true;
 	CHECK(rescue_owned_fans() == 0);
 	urgent_rescue = false;
+	/* A power cycle after a failed stop: the persistent latch and the BMC's manual bank both survive it. */
+	reset_mock();
+	file_write(armed_path, "");
+	CHECK(chmod(armed_path, 0600) == 0);
+	for (int fan = 0; fan < CARD_COUNT; fan++)
+		modes[fan + 2] = 2;
+	struct runtime boot = { .mode = MODE_STARTING,
+				.log_ok = true,
+				.state_ok = true };
+	config_defaults(&boot.config);
+	char boot_config[1024], boot_mapping[1024];
+	snprintf(boot_config, sizeof(boot_config), "%s/thermal.conf",
+		 fixture_directory);
+	snprintf(boot_mapping, sizeof(boot_mapping), "%s/mapping.conf",
+		 fixture_directory);
+	CHECK(config_refresh(&boot, boot_config, boot_mapping));
+	struct stat boot_marker;
+	boot.owned = !lstat(armed_path, &boot_marker);
+	CHECK(boot.owned);
+	runtime_step(&boot, true, true, false);
+	CHECK(boot.mode == MODE_AUTO && boot.verified && !boot.owned);
+	CHECK(access(armed_path, F_OK) != 0);
+	for (int fan = 0; fan < CARD_COUNT; fan++)
+		CHECK(modes[fan + 2] == 0);
+	for (int poll = 0; poll < HEALTHY_PROBES && boot.mode != MODE_MANUAL;
+	     poll++)
+		runtime_step(&boot, true, true, false);
+	CHECK(boot.mode == MODE_MANUAL && boot.verified && boot.owned);
+	CHECK(access(armed_path, F_OK) == 0);
+	puts("PASS boot latch: latch and manual bank left by a failed stop => rescue to verified automatic => latch cleared => healthy streak => manual");
 	signal_test();
 	/* All fixtures are private; retain their receipt path for audit instead of deleting unrelated state. */
 	printf("CPU fixture directory: %s\n", directory);

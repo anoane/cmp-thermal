@@ -359,7 +359,8 @@ static int arm_recovery(void)
 		O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (descriptor < 0)
 		return -1;
-	/* A file in /run is the takeover latch. Create it before the first bank write; never clear on error. */
+	/* ARMED_PATH (persistent, like the BMC fan modes) is the takeover latch. Create it before the first bank write;
+	 * never clear on error. */
 	return close(descriptor);
 }
 static int gpu_query(struct sample *sample)

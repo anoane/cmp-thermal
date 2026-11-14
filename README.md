@@ -33,7 +33,7 @@ The service state is in `/run/cmp-thermal/state.json`; `cmp-thermal --status` pr
 | Mode | Meaning |
 | --- | --- |
 | `starting` | First poll. |
-| `degraded-automatic` | The BMC's automatic control drives the fans; the daemon only observes. After three healthy probes (valid configuration and mapping, valid GPU telemetry, tach above floor, BMC automatic mode read back, log and state written) it creates the takeover latch `/run/cmp-thermal/armed` and takes the fans. |
+| `degraded-automatic` | The BMC's automatic control drives the fans; the daemon only observes. After three healthy probes (valid configuration and mapping, valid GPU telemetry, tach above floor, BMC automatic mode read back, log and state written) it creates the takeover latch `/var/lib/cmp-thermal/armed` and takes the fans. |
 | `manual` | **Normal operation**: the daemon owns FAN3–FAN6 and writes each fan's curve duty every poll, with read-back verification. |
 | `manual-hot` | Fan writes verify but GPU telemetry has not been healthy for three probes: all fans at 100%. |
 | `manual-unverified` | A write or read-back failed: all fans at 100% and retry. Three failed cycles fall back to `rescue`. |
@@ -52,6 +52,13 @@ Rules that always hold:
 - **Writes are gated.** `--apply` needs root, a systemd notify socket and watchdog, `dry_run 0`, and a
   readable `gate` file. Otherwise the daemon refuses to write. `--dry-run` never writes.
 - **Configuration is re-read every poll.** An invalid file moves the daemon to `rescue`.
+- **The takeover latch persists.** `/var/lib/cmp-thermal/armed` (root, 0600, created with `O_EXCL` before
+  the first bank write, never cleared on an error) marks the fans as the daemon's. Only a verified return to
+  BMC automatic removes it. It lives on persistent storage because the BMC keeps FAN3–FAN6 in manual through a
+  power cycle: if a stop cannot rescue the fans (for example during poweroff), the next start finds the latch,
+  goes to `rescue`, returns the bank to automatic with read-back, clears the latch, and takes over again after
+  three healthy probes. Without a latch, a manual bank is a foreign owner, and the daemon only observes
+  (`degraded-automatic`).
 - **Supervision:** systemd `Type=notify` with a 6 s watchdog (`SIGKILL`) and `Restart=on-failure`. The
   watchdog is notified only by the poll loop, whose budget is 2 s. Every stop runs `--rescue 3`, and a
   failure starts the independent `cmp-thermal-rescue.service`, which retries until the fans are back on
@@ -82,6 +89,10 @@ make -j4 all GPU_LOCK_PATH=/run/lock/gpu.lock && make test     # as a normal use
 sudo ./install.sh
 ```
 
+Site note: build with `make -j4 all GPU_LOCK_PATH=/path/to/your/gpu.lock`. The path must be the GPU-sharing lock
+file that your site's GPU job runner flocks; with another file the daemon cannot see GPU jobs, and quiet mode and
+clock resets would run during them.
+
 `install.sh` does the following:
 
 - checks that `build/cmp-thermal`, `/usr/bin/ipmitool` and `/usr/bin/nvidia-smi` exist;
@@ -108,8 +119,11 @@ The configuration is re-read every poll, so no restart is needed. A one-off dry 
 without the service, is `sudo /usr/local/sbin/cmp-thermal THERMAL.conf MAPPING.conf --dry-run 5`.
 
 `sudo ./uninstall.sh` disables and stops the service. Its `ExecStopPost` returns FAN3–FAN6 to BMC
-automatic, and the script runs the rescue again if the takeover latch is still present. It then removes
-the units and the binary. `--purge` also removes the configuration and logs.
+automatic, and the script runs the rescue again if the takeover latch is still present. If the latch
+remains, it stops and removes nothing. It then removes the units and the binary. `--purge` also removes the
+configuration, the logs and /var/lib/cmp-thermal. `install.sh` on a running service stops it first (the stop
+rescue returns the fans to automatic) and moves a latch left in `/run/cmp-thermal/armed` by a version before
+14 November 2026 to the persistent path, so the new start rescues first.
 
 The unit's `After=gpu-power-caps.service gen2.service` and `Before=anemone.service` order it against
 site-specific units. They are harmless where those units do not exist; `gpu-power-caps` is published

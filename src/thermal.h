@@ -45,8 +45,11 @@
 #ifndef GPU_LOCK_PATH
 #define GPU_LOCK_PATH "/run/lock/gpu.lock"
 #endif
+/* The takeover latch. It lives on persistent storage (the unit's WorkingDirectory, created by install.sh) because the
+ * state it guards, the BMC fan modes, survives a power cycle: a latch left by a failed stop makes the next start rescue
+ * the bank to automatic before it may take over again. */
 #ifndef ARMED_PATH
-#define ARMED_PATH "/run/cmp-thermal/armed"
+#define ARMED_PATH "/var/lib/cmp-thermal/armed"
 #endif
 struct curve_point {
 	double temperature, duty;

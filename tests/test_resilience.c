@@ -162,7 +162,7 @@ static int command(char *const args[], char *output, size_t capacity)
 		gpu_queries++;
 		slow_cycle = !slow_every_other_cycle || gpu_queries % 2 == 0;
 		if (!slow_call(gpu_delay_s) || gpu_fault == 4)
-			return -1; /* query timeout */
+			return COMMAND_TIMED_OUT; /* killed at the deadline */
 		size_t used = 0;
 		for (int card = 0; card < CARD_COUNT; card++) {
 			if (gpu_fault == 2 && card == 3)
@@ -177,12 +177,15 @@ static int command(char *const args[], char *output, size_t capacity)
 				gpu_fault == 1 ? "N/A" : "50",
 				idle_fixture ? 0 : 2048);
 		}
-		return 0;
+		/* 5: valid rows, then an error exit such as 15 (a GPU fallen off the bus). */
+		return gpu_fault == 5 ? COMMAND_FAILED : 0;
 	}
 	CHECK(!strcmp(args[0], IPMI_TOOL_PATH));
 	ipmi_calls++;
-	if (ipmi_fault || !slow_call(ipmi_delay_s))
-		return -1;
+	if (ipmi_fault)
+		return COMMAND_FAILED;
+	if (!slow_call(ipmi_delay_s))
+		return COMMAND_TIMED_OUT;
 	random_state = random_state * 1664525u + 1013904223u;
 	if (random_fail && random_state % 100 < 30)
 		return -1;
@@ -417,8 +420,10 @@ static void gpu_read_test(void)
 	CHECK(runtime.mode == MODE_MANUAL && runtime.verified &&
 	      row_has(&runtime, "\"held\":true"));
 	gpu_delay_s = 0;
-	runtime_step(&runtime, true, true, false);
-	CHECK(runtime.mode == MODE_MANUAL && runtime.verified);
+	for (int poll = 0; poll < HEALTHY_PROBES; poll++) {
+		runtime_step(&runtime, true, true, false);
+		CHECK(runtime.mode == MODE_MANUAL && runtime.verified);
+	}
 	gpu_delay_s = 1.5;
 	reap_delay_s = CHILD_REAP_S;
 	ipmi_delay_s = 0.11;
@@ -444,7 +449,9 @@ static void gpu_read_test(void)
 	      fans_at(&runtime, TWICE_SLEWED_DUTY) &&
 	      row_has(&runtime, "\"held\":false"));
 	puts("PASS one unanswered GPU read: last sample held one cycle, duty kept, row marked, next read resumes");
-	/* (c) Two consecutive unanswered reads: the second takes today's all-zones-hot path. */
+	/* (c) Two consecutive timed-out reads: the second takes today's all-zones-hot path. */
+	for (int poll = 1; poll < HEALTHY_PROBES; poll++)
+		runtime_step(&runtime, true, true, false);
 	held_step(&runtime);
 	gpu_fault = 4;
 	runtime_step(&runtime, true, true, false);
@@ -475,8 +482,11 @@ static void gpu_read_test(void)
 	CHECK(fans_at(&runtime, SLEWED_DUTY));
 	held_step(&runtime);
 	hot_fixture = true;
-	runtime_step(&runtime, true, true, false);
-	CHECK(runtime.mode == MODE_MANUAL && fans_at(&runtime, DUTY_FULL));
+	for (int poll = 0; poll < HEALTHY_PROBES; poll++) {
+		runtime_step(&runtime, true, true, false);
+		CHECK(runtime.mode == MODE_MANUAL &&
+		      fans_at(&runtime, DUTY_FULL));
+	}
 	held_step(&runtime);
 	CHECK(fans_at(&runtime, DUTY_FULL) && row_has(&runtime, "\"core\":90"));
 	runtime.previous -= SLEW_WINDOW_S;
@@ -495,6 +505,32 @@ static void gpu_read_test(void)
 		CHECK(runtime.duty[fan] == DUTY_FULL);
 	reset_mock();
 	puts("PASS hot readings around a held cycle: emergency 100%; invalid configuration and IPMI failure unchanged");
+	/* (h) Timeouts alternating with good reads: one hold, then the next timeout within HEALTHY_PROBES good reads takes
+	 * the all-zones-hot path, and the healthy streak recovers as before. */
+	runtime = fresh();
+	held_step(&runtime);
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL);
+	gpu_fault = 4;
+	runtime_step(&runtime, true, true, false);
+	gpu_fault = 0;
+	CHECK(runtime.mode == MODE_HOT && !runtime.telemetry_valid &&
+	      runtime.verified && fans_at(&runtime, DUTY_FULL) &&
+	      row_has(&runtime, "\"held\":false"));
+	for (int poll = 0; poll < HEALTHY_PROBES; poll++)
+		runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL);
+	puts("PASS alternating GPU timeouts: one hold, the next timeout before HEALTHY_PROBES good reads goes to 100%");
+	/* (i) An error exit after valid rows (nvidia-smi 15, GPU fallen off the bus) is never held. */
+	runtime = fresh();
+	gpu_fault = 5;
+	runtime_step(&runtime, true, true, false);
+	gpu_fault = 0;
+	CHECK(runtime.mode == MODE_HOT && !runtime.telemetry_valid &&
+	      !runtime.telemetry_held && fans_at(&runtime, DUTY_FULL) &&
+	      row_has(&runtime, "\"held\":false"));
+	reset_mock();
+	puts("PASS GPU tool error exit with valid rows: no hold, verified 100% and manual-hot at once");
 }
 /* (g) The worst cycle, every tool hung and a 1 s reap at both kills, and the main loop's longest keepalive gap with
  * fast and worst cycles alternating stay inside the unit's WatchdogSec with the margin printed. */
@@ -603,7 +639,9 @@ int main(int argc, char **argv)
 				 NULL };
 		return thermal_program_main(4, args);
 	}
-	const char *base = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+	const char *base = getenv("TMPDIR");
+	if (!base || !*base)
+		base = "/tmp";
 	char directory[256];
 	snprintf(directory, sizeof(directory),
 		 "%s/cmp-thermal-resilience-XXXXXX", base);
@@ -678,7 +716,7 @@ int main(int argc, char **argv)
 	CHECK(runtime.mode == MODE_AUTO || runtime.mode == MODE_RESCUE);
 	mismatch = 0;
 	puts("PASS inconsistent readback: persistence threshold and rescue");
-	for (int fault = 1; fault <= 4; fault++) {
+	for (int fault = 1; fault <= 5; fault++) {
 		runtime = fresh();
 		gpu_fault = fault;
 		runtime_step(&runtime, true, true, false);
@@ -696,7 +734,7 @@ int main(int argc, char **argv)
 			runtime_step(&runtime, true, true, false);
 		CHECK(runtime.mode == MODE_MANUAL);
 	}
-	puts("PASS N/A, missing, implausible GPU data and a second query timeout: verified high duty, recover without restart");
+	puts("PASS N/A, missing, implausible GPU data, a second query timeout and an error exit: verified high duty, recover without restart");
 	runtime = fresh();
 	pin_fail = 1;
 	for (int card = 0; card < CARD_COUNT; card++)

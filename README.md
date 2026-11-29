@@ -43,11 +43,17 @@ Rules that always hold:
 
 - **Full duty** on any CMP at `core_limit` (at most 85 C) or `hbm_limit` (at most 95 C), on missing, stale,
   out-of-range or wrong-identity GPU telemetry, and on an unreadable or below-floor tachometer.
-- **One unanswered GPU read is held.** In verified `manual` control, a single `nvidia-smi` query that fails or
-  times out (for example behind another process's full `nvidia-smi`) reuses the previous cycle's valid sample
-  for one cycle, if it is younger than `stale_s`. The duty is never lowered on a held sample, its
-  `core_limit`/`hbm_limit` still force 100%, and the poll row carries `"held":true`. A second consecutive
-  failure, an answer with bad data, and every other mode take the full-duty path above.
+- **One timed-out GPU read is held.** In verified `manual` control, a single `nvidia-smi` query killed at its
+  1 s limit without an answer (for example behind another process's full `nvidia-smi`) reuses the previous
+  cycle's valid sample for one cycle, if it is younger than `stale_s` and at least three good reads have
+  followed the last hold or failure. A held cycle neither lowers nor raises the duty and keeps quiet mode as
+  it was; its sample's `core_limit`/`hbm_limit` still force 100%. A real rise is therefore seen up to one
+  cycle late: the blind window is the held sample's age plus one cycle, under `stale_s`. The poll row carries
+  `"held":true` (all other rows `"held":false`) and `state.json` `"telemetry_held":true`; the journal gets a
+  rate-limited warning `gpu-telemetry-timed-out-holding-last-sample`. A second consecutive failure, a timeout
+  within three good reads of a hold, any completed query with an error exit (for example nvidia-smi 15, a GPU
+  fallen off the bus) or a missing tool, an answer with bad data, and every other mode take the full-duty
+  path above.
 - A fan marked `unassigned` in `mapping.conf` always runs at 100%.
 - In normal control each fan follows the piecewise-linear `curve` of `max(core, HBM)` of its mapped card,
   never below `floor_percent`. It slews at `slew_percent_s` per second, with `hysteresis_c` on falling
@@ -67,8 +73,11 @@ Rules that always hold:
 - **Supervision:** systemd `Type=notify` with a 6 s watchdog (`SIGKILL`) and `Restart=on-failure`. The
   watchdog is notified only by the poll loop, after each cycle and after each sleep. A cycle's IO budget is
   3 s; the GPU query has its own 1 s limit, so tach and the fan write keep at least 1 s even after a killed
-  query is reaped (at most 1 s). The worst cycle, 3 s plus one 1 s reap, leaves a 2 s watchdog margin
-  (`make test` measures it). Every stop runs `--rescue 3`, and a
+  query is reaped (at most 1 s). The 1 s floor fits the six-call fan write at idle BMC speed (about 0.55-0.8 s);
+  a BMC slower than about 0.14 s per call after a killed query that also takes the full reap can still miss it,
+  which gives `manual-unverified` at 100% as before. The worst cycle, 3 s plus one 1 s reap, leaves a 2 s
+  watchdog margin (`make test` measures it; run it on an unloaded host, its wall-clock bounds allow 0.3 s of
+  scheduling slack). Every stop runs `--rescue 3`, and a
   failure starts the independent `cmp-thermal-rescue.service`, which retries until the fans are back on
   BMC automatic or at a verified 100%.
 - **Clock pin:** a busy CMP gets `nvidia-smi -lgc clock_min,clock_max`. After `idle_s` idle it gets

@@ -86,7 +86,11 @@ static bool io_available(void)
 	       (!operation_deadline || monotonic_s() < operation_deadline);
 }
 /* Fixed argv only; no shell and no stderr/command line capture (secrets never enter logs).
- * Kill/reap only a child we created. The systemd cgroup supplies the final deadline for D-state IO. */
+ * Kill/reap only a child we created. The systemd cgroup supplies the final deadline for D-state IO.
+ * COMMAND_TIMED_OUT: the child was still running at the deadline and was killed. Every other failure, including a
+ * completed child with a non-zero exit, an exec failure, overflow or a previous child still unreaped, is
+ * COMMAND_FAILED. */
+enum { COMMAND_FAILED = -1, COMMAND_TIMED_OUT = -2 };
 #ifdef THERMAL_TEST
 static int command(char *const arguments[], char *output, size_t capacity);
 #else
@@ -128,7 +132,7 @@ static int command(char *const arguments[], char *output, size_t capacity)
 	if (operation_deadline && deadline > operation_deadline)
 		deadline = operation_deadline;
 	size_t used = 0;
-	int status = 0, result = -1;
+	int status = 0, result = COMMAND_FAILED;
 	for (;;) {
 		ssize_t received = read(descriptors[0], output + used,
 					capacity - used - 1);
@@ -145,13 +149,16 @@ static int command(char *const arguments[], char *output, size_t capacity)
 						 WEXITSTATUS(status) == 0 &&
 						 used < capacity - 1 ?
 					 0 :
-					 -1;
+					 COMMAND_FAILED;
 			child = -1;
 			break;
 		}
-		if (waited < 0 || used == capacity - 1 ||
-		    monotonic_s() >= deadline)
+		if (waited < 0 || used == capacity - 1)
 			break;
+		if (monotonic_s() >= deadline) {
+			result = COMMAND_TIMED_OUT;
+			break;
+		}
 		struct pollfd descriptor = { descriptors[0], POLLIN, 0 };
 		poll(&descriptor, 1, 20);
 	}
@@ -368,8 +375,9 @@ static int arm_recovery(void)
 	 * never clear on error. */
 	return close(descriptor);
 }
-enum { GPU_NO_ANSWER = -1, GPU_BAD_ANSWER = -2 };
-/* GPU_NO_ANSWER: the tool failed or timed out. GPU_BAD_ANSWER: it answered, but not with four valid CMP rows. */
+/* GPU_READ_TIMED_OUT: the query was killed at its deadline without an answer. GPU_READ_FAILED: every other failure,
+ * including an error exit (for example a GPU fallen off the bus) and an answer without four valid CMP rows. */
+enum { GPU_READ_TIMED_OUT = -1, GPU_READ_FAILED = -2 };
 static int gpu_query(struct sample *sample)
 {
 	char output[TEXT_CAPACITY];
@@ -379,9 +387,11 @@ static int gpu_query(struct sample *sample)
 		"--format=csv,noheader,nounits", NULL
 	};
 	sample->timestamp = monotonic_s();
-	if (command(arguments, output, sizeof(output)))
-		return GPU_NO_ANSWER;
-	return sample_parse(output, sample) ? GPU_BAD_ANSWER : 0;
+	int result = command(arguments, output, sizeof(output));
+	if (result)
+		return result == COMMAND_TIMED_OUT ? GPU_READ_TIMED_OUT :
+						     GPU_READ_FAILED;
+	return sample_parse(output, sample) ? GPU_READ_FAILED : 0;
 }
 static int tach_query(struct sample *sample)
 {

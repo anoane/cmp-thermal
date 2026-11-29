@@ -24,9 +24,10 @@ struct runtime {
 	struct config config;
 	struct control_state control;
 	enum cooling_mode mode;
-	unsigned failures, healthy, gpu_healthy;
-	bool owned, verified, telemetry_valid, quiet_eligible, job_active,
-		ever_manual;
+	/* hold_credit: good GPU reads since the last hold or failure, at most HEALTHY_PROBES. */
+	unsigned failures, healthy, gpu_healthy, hold_credit;
+	bool owned, verified, telemetry_valid, telemetry_held, quiet_eligible,
+		job_active, ever_manual;
 	bool log_ok, state_ok;
 	int duty[CARD_COUNT], action[CARD_COUNT];
 	long last_readback, last_error_time;
@@ -184,12 +185,14 @@ static int state_write(const struct runtime *runtime)
 		"{\"mode\":\"%s\",\"pid\":%ld,\"updated_unix_s\":%ld,\"consecutive_failures\":%u,"
 		"\"healthy_probes\":%u,\"last_error\":\"%s\",\"last_error_time\":%ld,"
 		"\"last_successful_readback\":%ld,\"fan_verified\":%s,\"telemetry_valid\":%s,"
-		"\"quiet\":%s,\"quiet_eligible\":%s,\"gpu_job_active\":%s,\"io_retries\":%u,\"duties\":[",
+		"\"telemetry_held\":%s,\"quiet\":%s,\"quiet_eligible\":%s,\"gpu_job_active\":%s,\"io_retries\":%u,"
+		"\"duties\":[",
 		mode_name(runtime->mode), (long)getpid(), (long)time(NULL),
 		runtime->failures, runtime->healthy, runtime->last_error,
 		runtime->last_error_time, runtime->last_readback,
 		runtime->verified ? "true" : "false",
 		runtime->telemetry_valid ? "true" : "false",
+		runtime->telemetry_held ? "true" : "false",
 		runtime->control.quiet ? "true" : "false",
 		runtime->quiet_eligible ? "true" : "false",
 		runtime->job_active ? "true" : "false", retry_count);
@@ -426,12 +429,16 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 		gpu_ok = sample_validate(&runtime->config, &check,
 					 monotonic_s()) == 0;
 	}
-	/* In verified manual control, one unanswered read reuses the previous cycle's valid sample while it is younger than
-	 * stale_s. The failure clears that sample, so a second consecutive failure takes the all-zones-hot path. */
+	/* In verified manual control, one read killed at its deadline reuses the previous cycle's valid sample while it is
+	 * younger than stale_s, and only after HEALTHY_PROBES good reads since the last hold or failure. The timeout clears
+	 * that sample, so a second consecutive failure takes the all-zones-hot path; so does a timeout after a recent
+	 * hold, which bounds alternating faults. Error exits and bad answers are never held. */
 	struct sample held_sample = runtime->last_good;
 	runtime->last_good = gpu_ok ? sample : (struct sample){ 0 };
-	bool held = gpu_status == GPU_NO_ANSWER && config_valid &&
-		    runtime->mode == MODE_MANUAL && held_sample.timestamp > 0;
+	bool held = gpu_status == GPU_READ_TIMED_OUT && config_valid &&
+		    runtime->mode == MODE_MANUAL &&
+		    runtime->hold_credit >= HEALTHY_PROBES &&
+		    held_sample.timestamp > 0;
 	if (held) {
 		for (int fan = 0; fan < CARD_COUNT; fan++)
 			held_sample.rpm[fan] = runtime->config.rpm_floor[fan];
@@ -439,16 +446,21 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 				       monotonic_s()) == 0;
 	}
 	runtime->telemetry_valid = gpu_ok || held;
+	runtime->telemetry_held = held;
 	if (gpu_ok) {
 		if (runtime->gpu_healthy < HEALTHY_PROBES)
 			runtime->gpu_healthy++;
-	} else if (held) {
+		if (runtime->hold_credit < HEALTHY_PROBES)
+			runtime->hold_credit++;
+	} else
+		runtime->hold_credit = 0;
+	if (held) {
 		memcpy(sample.cards, held_sample.cards, sizeof(sample.cards));
 		sample.timestamp = held_sample.timestamp;
 		runtime_error(runtime, ERROR_GPU_HELD,
-			      "gpu-telemetry-unanswered-holding-last-sample",
+			      "gpu-telemetry-timed-out-holding-last-sample",
 			      false);
-	} else {
+	} else if (!gpu_ok) {
 		runtime->gpu_healthy = 0;
 		for (int card = 0; card < CARD_COUNT; card++)
 			runtime->control.idle_since[card] = 0;

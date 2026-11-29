@@ -73,7 +73,9 @@ static int command(char *const arguments[], char *output, size_t capacity)
 }
 int main(void)
 {
-	const char *base = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+	const char *base = getenv("TMPDIR");
+	if (!base || !*base)
+		base = "/tmp";
 	char directory[256];
 	snprintf(directory, sizeof(directory), "%s/cmp-thermal-unit-XXXXXX",
 		 base);

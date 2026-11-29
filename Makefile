@@ -7,7 +7,7 @@ ifdef GPU_LOCK_PATH
 CFLAGS += -DGPU_LOCK_PATH=\"$(GPU_LOCK_PATH)\"
 endif
 # Test fixtures go under TMPDIR (default /tmp), passed through sudo.
-TMPDIR ?= /tmp
+TMPDIR := $(or $(TMPDIR),/tmp)
 all: build/cmp-thermal build/test-control build/test-backend build/test-process build/test-resilience
 build:
 	mkdir -p build

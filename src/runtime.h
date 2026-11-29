@@ -11,6 +11,7 @@ enum cooling_mode {
 enum error_class {
 	ERROR_IPMI,
 	ERROR_GPU,
+	ERROR_GPU_HELD,
 	ERROR_CLOCK,
 	ERROR_CONFIG,
 	ERROR_OWNER,
@@ -32,6 +33,8 @@ struct runtime {
 	char last_error[160];
 	double error_logged[ERROR_COUNT], clock_retry[CARD_COUNT], previous;
 	uint64_t config_hash;
+	/* The previous cycle's valid GPU read; timestamp 0 after a failed read. */
+	struct sample last_good;
 };
 static const char *mode_name(enum cooling_mode mode)
 {
@@ -412,8 +415,9 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 	struct sample sample = { 0 };
 	double cycle_deadline = operation_deadline;
 	operation_deadline =
-		fmin(cycle_deadline, monotonic_s() + LOOP_BUDGET_S / 2);
-	bool gpu_ok = gpu_query(&sample) == 0;
+		fmin(cycle_deadline, monotonic_s() + GPU_READ_LIMIT_S);
+	int gpu_status = gpu_query(&sample);
+	bool gpu_ok = gpu_status == 0;
 	operation_deadline = cycle_deadline;
 	if (gpu_ok) {
 		struct sample check = sample;
@@ -422,10 +426,28 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 		gpu_ok = sample_validate(&runtime->config, &check,
 					 monotonic_s()) == 0;
 	}
-	runtime->telemetry_valid = gpu_ok;
+	/* In verified manual control, one unanswered read reuses the previous cycle's valid sample while it is younger than
+	 * stale_s. The failure clears that sample, so a second consecutive failure takes the all-zones-hot path. */
+	struct sample held_sample = runtime->last_good;
+	runtime->last_good = gpu_ok ? sample : (struct sample){ 0 };
+	bool held = gpu_status == GPU_NO_ANSWER && config_valid &&
+		    runtime->mode == MODE_MANUAL && held_sample.timestamp > 0;
+	if (held) {
+		for (int fan = 0; fan < CARD_COUNT; fan++)
+			held_sample.rpm[fan] = runtime->config.rpm_floor[fan];
+		held = sample_validate(&runtime->config, &held_sample,
+				       monotonic_s()) == 0;
+	}
+	runtime->telemetry_valid = gpu_ok || held;
 	if (gpu_ok) {
 		if (runtime->gpu_healthy < HEALTHY_PROBES)
 			runtime->gpu_healthy++;
+	} else if (held) {
+		memcpy(sample.cards, held_sample.cards, sizeof(sample.cards));
+		sample.timestamp = held_sample.timestamp;
+		runtime_error(runtime, ERROR_GPU_HELD,
+			      "gpu-telemetry-unanswered-holding-last-sample",
+			      false);
 	} else {
 		runtime->gpu_healthy = 0;
 		for (int card = 0; card < CARD_COUNT; card++)
@@ -473,7 +495,14 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 					runtime->config.quiet_core_limit &&
 				value->hbm <= runtime->config.quiet_hbm_limit;
 		}
-	if (config_valid && gpu_ok) {
+	if (held) {
+		/* A held sample never lowers the duty; its emergency limits still force 100%. */
+		for (int card = 0; card < CARD_COUNT; card++)
+			if (sample.cards[card].core >=
+				    runtime->config.core_limit ||
+			    sample.cards[card].hbm >= runtime->config.hbm_limit)
+				full_duty(runtime);
+	} else if (config_valid && gpu_ok) {
 		struct sample demand = sample;
 		/* gpu_hold uses ~600 MiB, below the normal threshold. A guarded job is nevertheless busy. */
 		if (job_active)
@@ -524,7 +553,7 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 	}
 	if (runtime->mode == MODE_MANUAL || runtime->mode == MODE_HOT ||
 	    runtime->mode == MODE_UNVERIFIED) {
-		if (!gpu_ok || !tach_ok ||
+		if (!runtime->telemetry_valid || !tach_ok ||
 		    runtime->gpu_healthy < HEALTHY_PROBES || runtime->failures)
 			full_duty(runtime);
 		bool applied =
@@ -536,7 +565,8 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 		if (applied && tach_ok) {
 			runtime->failures = 0;
 			transition(runtime,
-				   gpu_ok && runtime->gpu_healthy >=
+				   runtime->telemetry_valid &&
+						   runtime->gpu_healthy >=
 							   HEALTHY_PROBES ?
 					   MODE_MANUAL :
 					   MODE_HOT);
@@ -561,8 +591,9 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 		runtime->log_ok = poll_log(&runtime->config, &sample,
 					   runtime->duty, runtime->action,
 					   runtime->control.quiet,
-					   mode_name(runtime->mode), gpu_ok,
-					   tach_known, runtime->verified) == 0;
+					   mode_name(runtime->mode),
+					   runtime->telemetry_valid, tach_known,
+					   runtime->verified, held) == 0;
 		if (!runtime->log_ok) {
 			runtime_error(runtime, ERROR_LOG,
 				      "poll-log-unavailable", true);
@@ -572,7 +603,8 @@ static void runtime_step(struct runtime *runtime, bool config_valid,
 			}
 		}
 	}
-	runtime->previous = started;
+	if (!held) /* the next control step slews over the held cycle too */
+		runtime->previous = started;
 	ipmi_retries = false;
 	operation_deadline = 0;
 }

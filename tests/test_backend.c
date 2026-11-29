@@ -175,7 +175,7 @@ int main(void)
 		CHECK(ftruncate(fileno(log), LOG_ROTATE_BYTES) == 0);
 		CHECK(fclose(log) == 0);
 		CHECK(poll_log(&config, &sample, duty, no_actions, false,
-			       "manual", true, true, true) == 0);
+			       "manual", true, true, true, false) == 0);
 	}
 	for (int generation = 0; generation <= LOG_GENERATIONS; generation++) {
 		char path[1024];

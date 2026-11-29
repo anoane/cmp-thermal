@@ -28,6 +28,10 @@ static int ipmi_fault, gpu_fault, random_fail, mismatch, fail_once;
 static unsigned random_state;
 static bool partial, idle_fixture, quiet_tach_fixture;
 static int forced_tach_rpm;
+/* Simulated tool latency: per GPU query, per IPMI call, and the reap after a kill at the deadline. */
+static double gpu_delay_s, ipmi_delay_s, reap_delay_s;
+static bool hot_fixture, slow_every_other_cycle, slow_cycle;
+static unsigned gpu_queries;
 enum {
 	LEGACY_QUIET_RPM = 1600,
 	SAFE_QUIET_RPM = 2000,
@@ -102,6 +106,9 @@ static void reset_mock(void)
 	idle_fixture = false;
 	quiet_tach_fixture = false;
 	forced_tach_rpm = 0;
+	gpu_delay_s = ipmi_delay_s = reap_delay_s = 0;
+	hot_fixture = slow_every_other_cycle = slow_cycle = false;
+	gpu_queries = 0;
 	bmc_qualified = true;
 	writes_enabled = true;
 	ipmi_retries = false;
@@ -111,6 +118,29 @@ static void reset_mock(void)
 	retry_count = 0;
 	reset_guard_blocked = false;
 	unlink(armed_path);
+}
+static void sleep_s(double seconds)
+{
+	if (seconds <= 0)
+		return;
+	struct timespec delay = { (time_t)seconds,
+				  (long)((seconds - (time_t)seconds) * 1e9) };
+	nanosleep(&delay, NULL);
+}
+/* Like command(): a call slower than its deadline is killed there, and its reap may take reap_delay_s more. */
+static bool slow_call(double delay)
+{
+	if (delay <= 0 || !slow_cycle)
+		return true;
+	double now = monotonic_s(), deadline = now + COMMAND_TIMEOUT_S;
+	if (operation_deadline && deadline > operation_deadline)
+		deadline = operation_deadline;
+	if (now + delay < deadline) {
+		sleep_s(delay);
+		return true;
+	}
+	sleep_s(deadline - now + reap_delay_s);
+	return false;
 }
 static int command(char *const args[], char *output, size_t capacity)
 {
@@ -129,7 +159,9 @@ static int command(char *const args[], char *output, size_t capacity)
 				return -1;
 			return 0;
 		}
-		if (gpu_fault == 4)
+		gpu_queries++;
+		slow_cycle = !slow_every_other_cycle || gpu_queries % 2 == 0;
+		if (!slow_call(gpu_delay_s) || gpu_fault == 4)
 			return -1; /* query timeout */
 		size_t used = 0;
 		for (int card = 0; card < CARD_COUNT; card++) {
@@ -138,7 +170,10 @@ static int command(char *const args[], char *output, size_t capacity)
 			used += (size_t)snprintf(
 				output + used, capacity - used,
 				"%s, NVIDIA CMP 170HX, 0x20C210DE, %s, %s, 0, %d, 1485, P0\n",
-				cmp_bdfs[card], gpu_fault == 3 ? "999" : "40",
+				cmp_bdfs[card],
+				gpu_fault == 3 ? "999" :
+				hot_fixture    ? "90" :
+						 "40",
 				gpu_fault == 1 ? "N/A" : "50",
 				idle_fixture ? 0 : 2048);
 		}
@@ -146,7 +181,7 @@ static int command(char *const args[], char *output, size_t capacity)
 	}
 	CHECK(!strcmp(args[0], IPMI_TOOL_PATH));
 	ipmi_calls++;
-	if (ipmi_fault)
+	if (ipmi_fault || !slow_call(ipmi_delay_s))
 		return -1;
 	random_state = random_state * 1664525u + 1013904223u;
 	if (random_fail && random_state % 100 < 30)
@@ -335,6 +370,209 @@ static void signal_test(void)
 	unlink(socket_path);
 	puts("PASS actual main SIGTERM: verified automatic, exit0, private mocked hardware");
 }
+static bool row_has(const struct runtime *runtime, const char *text)
+{
+	static char line[TEXT_CAPACITY], row[TEXT_CAPACITY];
+	FILE *stream = fopen(runtime->config.log_path, "r");
+	CHECK(stream != NULL);
+	row[0] = 0;
+	while (fgets(line, sizeof(line), stream))
+		strcpy(row, line);
+	CHECK(fclose(stream) == 0);
+	return strstr(row, text) != NULL;
+}
+static bool fans_at(const struct runtime *runtime, int duty)
+{
+	bool all = true;
+	for (int fan = 0; fan < CARD_COUNT; fan++)
+		all = all && runtime->duty[fan] == duty &&
+		      duties[FIRST_CMP_SLOT + fan] == duty;
+	return all;
+}
+enum { SLEW_WINDOW_S = 10, SLEWED_DUTY = 80, TWICE_SLEWED_DUTY = 60 };
+static void held_step(struct runtime *runtime)
+{
+	runtime->previous -=
+		SLEW_WINDOW_S; /* a control step would lower the duty */
+	gpu_fault = 4;
+	runtime_step(runtime, true, true, false);
+	gpu_fault = 0;
+	CHECK(runtime->mode == MODE_MANUAL && runtime->verified &&
+	      runtime->telemetry_valid && runtime->failures == 0);
+	CHECK(row_has(runtime, "\"fan_verified\":true") &&
+	      row_has(runtime, "\"held\":true"));
+}
+static void gpu_read_test(void)
+{
+	/* (a) Another full nvidia-smi stalls the query (0.95 s answer, then 1.5 s killed at the 1 s limit, then killed
+	 * with a 1 s reap) while IPMI calls are slow: the fan write still verifies and no fail-safe follows. */
+	struct runtime runtime = fresh();
+	gpu_delay_s = 0.95;
+	ipmi_delay_s = 0.15;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL && runtime.verified &&
+	      row_has(&runtime, "\"held\":false"));
+	gpu_delay_s = 1.5;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL && runtime.verified &&
+	      row_has(&runtime, "\"held\":true"));
+	gpu_delay_s = 0;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL && runtime.verified);
+	gpu_delay_s = 1.5;
+	reap_delay_s = CHILD_REAP_S;
+	ipmi_delay_s = 0.11;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL && runtime.verified &&
+	      row_has(&runtime, "\"held\":true"));
+	gpu_delay_s = ipmi_delay_s = reap_delay_s = 0;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL && runtime.verified &&
+	      runtime.duty[0] < DUTY_FULL && /* slewing down, no fail-safe */
+	      row_has(&runtime, "\"telemetry_valid\":true"));
+	puts("PASS stalled GPU read behind a full nvidia-smi: fan write verified within budget, no fail-safe");
+	/* (b) One unanswered read: the last good sample is held for one cycle, never lowering the duty. */
+	runtime = fresh();
+	runtime.previous -= SLEW_WINDOW_S;
+	runtime_step(&runtime, true, true, false);
+	CHECK(fans_at(&runtime, SLEWED_DUTY));
+	held_step(&runtime);
+	CHECK(fans_at(&runtime, SLEWED_DUTY) &&
+	      row_has(&runtime, "\"core\":40,\"hbm\":50"));
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL &&
+	      fans_at(&runtime, TWICE_SLEWED_DUTY) &&
+	      row_has(&runtime, "\"held\":false"));
+	puts("PASS one unanswered GPU read: last sample held one cycle, duty kept, row marked, next read resumes");
+	/* (c) Two consecutive unanswered reads: the second takes today's all-zones-hot path. */
+	held_step(&runtime);
+	gpu_fault = 4;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_HOT && !runtime.telemetry_valid &&
+	      runtime.verified && fans_at(&runtime, DUTY_FULL));
+	CHECK(row_has(&runtime, "\"telemetry_valid\":false") &&
+	      row_has(&runtime, "\"held\":false"));
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_HOT && fans_at(&runtime, DUTY_FULL));
+	gpu_fault = 0;
+	for (int poll = 0; poll < HEALTHY_PROBES; poll++)
+		runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL);
+	puts("PASS two consecutive unanswered GPU reads: 100% and manual-hot as before, healthy streak recovers");
+	/* (d) A last good sample older than stale_s is never held. */
+	runtime = fresh();
+	runtime.last_good.timestamp -= runtime.config.stale_s;
+	gpu_fault = 4;
+	runtime_step(&runtime, true, true, false);
+	gpu_fault = 0;
+	CHECK(runtime.mode == MODE_HOT && fans_at(&runtime, DUTY_FULL) &&
+	      row_has(&runtime, "\"held\":false"));
+	puts("PASS stale last sample: no hold, 100% and manual-hot");
+	/* (e) Hot readings around a held cycle keep the emergency 100%; rescue conditions are unchanged. */
+	runtime = fresh();
+	runtime.previous -= SLEW_WINDOW_S;
+	runtime_step(&runtime, true, true, false);
+	CHECK(fans_at(&runtime, SLEWED_DUTY));
+	held_step(&runtime);
+	hot_fixture = true;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL && fans_at(&runtime, DUTY_FULL));
+	held_step(&runtime);
+	CHECK(fans_at(&runtime, DUTY_FULL) && row_has(&runtime, "\"core\":90"));
+	runtime.previous -= SLEW_WINDOW_S;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_MANUAL && fans_at(&runtime, DUTY_FULL));
+	runtime = fresh();
+	gpu_fault = 4;
+	runtime_step(&runtime, false, true, false);
+	CHECK(runtime.mode == MODE_AUTO && access(armed_path, F_OK) != 0);
+	runtime = fresh();
+	gpu_fault = 4;
+	ipmi_fault = 1;
+	runtime_step(&runtime, true, true, false);
+	CHECK(runtime.mode == MODE_UNVERIFIED && runtime.failures == 1);
+	for (int fan = 0; fan < CARD_COUNT; fan++)
+		CHECK(runtime.duty[fan] == DUTY_FULL);
+	reset_mock();
+	puts("PASS hot readings around a held cycle: emergency 100%; invalid configuration and IPMI failure unchanged");
+}
+/* (g) The worst cycle, every tool hung and a 1 s reap at both kills, and the main loop's longest keepalive gap with
+ * fast and worst cycles alternating stay inside the unit's WatchdogSec with the margin printed. */
+static void watchdog_test(void)
+{
+	enum { WATCHDOG_POLLS = 4, MESSAGE_WAIT_MS = 20, FIXTURE_LIMIT_S = 60 };
+	const double scheduling_slack_s = 0.3, required_margin_s = 1.5;
+	double watchdog_s = 0;
+	char line[256];
+	FILE *unit = fopen("systemd/cmp-thermal.service", "r");
+	CHECK(unit != NULL);
+	while (fgets(line, sizeof(line), unit))
+		sscanf(line, "WatchdogSec=%lf", &watchdog_s);
+	CHECK(fclose(unit) == 0 && watchdog_s > 0);
+	struct runtime runtime = fresh();
+	gpu_delay_s = ipmi_delay_s = 10 * COMMAND_TIMEOUT_S;
+	reap_delay_s = CHILD_REAP_S;
+	double start = monotonic_s();
+	runtime_step(&runtime, true, true, false);
+	double cycle = monotonic_s() - start;
+	CHECK(runtime.mode == MODE_UNVERIFIED);
+	CHECK(cycle >= LOOP_BUDGET_S &&
+	      cycle < LOOP_BUDGET_S + CHILD_REAP_S + scheduling_slack_s);
+	slow_every_other_cycle = true;
+	gpu_queries = 0;
+	unlink(armed_path);
+	char socket_path[1024], config_path[1024], mapping_path[1024];
+	snprintf(socket_path, sizeof(socket_path), "%s/notify-watchdog",
+		 fixture_directory);
+	snprintf(config_path, sizeof(config_path), "%s/thermal.conf",
+		 fixture_directory);
+	snprintf(mapping_path, sizeof(mapping_path), "%s/mapping.conf",
+		 fixture_directory);
+	int receiver = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_un address = { .sun_family = AF_UNIX };
+	CHECK(receiver >= 0 && strlen(socket_path) < sizeof(address.sun_path));
+	strcpy(address.sun_path, socket_path);
+	CHECK(bind(receiver, (struct sockaddr *)&address, sizeof(address)) ==
+	      0);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (!child) {
+		setenv("NOTIFY_SOCKET", socket_path, 1);
+		setenv("WATCHDOG_USEC", "6000000", 1);
+		char polls[16];
+		snprintf(polls, sizeof(polls), "%d", WATCHDOG_POLLS);
+		char *args[] = { "cmp-thermal", config_path, mapping_path,
+				 "--apply",	polls,	     NULL };
+		_exit(thermal_program_main(5, args));
+	}
+	double previous = 0, longest = 0,
+	       limit = monotonic_s() + FIXTURE_LIMIT_S;
+	int messages = 0, status = 0;
+	pid_t done = 0;
+	while (!done && monotonic_s() < limit) {
+		struct pollfd descriptor = { receiver, POLLIN, 0 };
+		char note[256];
+		if (poll(&descriptor, 1, MESSAGE_WAIT_MS) > 0 &&
+		    recv(receiver, note, sizeof(note), 0) > 0) {
+			double now = monotonic_s();
+			if (previous)
+				longest = fmax(longest, now - previous);
+			previous = now;
+			messages++;
+		}
+		done = waitpid(child, &status, WNOHANG);
+	}
+	CHECK(done == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	close(receiver);
+	unlink(socket_path);
+	double margin = watchdog_s - fmax(longest, cycle);
+	CHECK(messages >= WATCHDOG_POLLS &&
+	      longest < LOOP_BUDGET_S + CHILD_REAP_S + scheduling_slack_s);
+	CHECK(margin >= required_margin_s);
+	printf("PASS watchdog: worst cycle %.2f s, longest keepalive gap %.2f s, WatchdogSec %.0f s, margin %.2f s\n",
+	       cycle, longest, watchdog_s, margin);
+	reset_mock();
+}
 int main(int argc, char **argv)
 {
 	if (argc == 3 && !strcmp(argv[1], "--rescue-fixture")) {
@@ -444,6 +682,11 @@ int main(int argc, char **argv)
 		runtime = fresh();
 		gpu_fault = fault;
 		runtime_step(&runtime, true, true, false);
+		if (fault ==
+		    4) { /* one unanswered read is held; the second consecutive one is not */
+			CHECK(runtime.mode == MODE_MANUAL);
+			runtime_step(&runtime, true, true, false);
+		}
 		CHECK(runtime.mode == MODE_HOT);
 		CHECK(!runtime.control.quiet);
 		for (int fan = 0; fan < CARD_COUNT; fan++)
@@ -453,7 +696,7 @@ int main(int argc, char **argv)
 			runtime_step(&runtime, true, true, false);
 		CHECK(runtime.mode == MODE_MANUAL);
 	}
-	puts("PASS N/A, missing, implausible GPU data and query timeout: verified high duty, recover without restart");
+	puts("PASS N/A, missing, implausible GPU data and a second query timeout: verified high duty, recover without restart");
 	runtime = fresh();
 	pin_fail = 1;
 	for (int card = 0; card < CARD_COUNT; card++)
@@ -584,6 +827,8 @@ int main(int argc, char **argv)
 	CHECK(boot.mode == MODE_MANUAL && boot.verified && boot.owned);
 	CHECK(access(armed_path, F_OK) == 0);
 	puts("PASS boot latch: latch and manual bank left by a failed stop => rescue to verified automatic => latch cleared => healthy streak => manual");
+	gpu_read_test();
+	watchdog_test();
 	signal_test();
 	/* All fixtures are private; retain their receipt path for audit instead of deleting unrelated state. */
 	printf("CPU fixture directory: %s\n", directory);

@@ -43,6 +43,11 @@ Rules that always hold:
 
 - **Full duty** on any CMP at `core_limit` (at most 85 C) or `hbm_limit` (at most 95 C), on missing, stale,
   out-of-range or wrong-identity GPU telemetry, and on an unreadable or below-floor tachometer.
+- **One unanswered GPU read is held.** In verified `manual` control, a single `nvidia-smi` query that fails or
+  times out (for example behind another process's full `nvidia-smi`) reuses the previous cycle's valid sample
+  for one cycle, if it is younger than `stale_s`. The duty is never lowered on a held sample, its
+  `core_limit`/`hbm_limit` still force 100%, and the poll row carries `"held":true`. A second consecutive
+  failure, an answer with bad data, and every other mode take the full-duty path above.
 - A fan marked `unassigned` in `mapping.conf` always runs at 100%.
 - In normal control each fan follows the piecewise-linear `curve` of `max(core, HBM)` of its mapped card,
   never below `floor_percent`. It slews at `slew_percent_s` per second, with `hysteresis_c` on falling
@@ -60,7 +65,10 @@ Rules that always hold:
   three healthy probes. Without a latch, a manual bank is a foreign owner, and the daemon only observes
   (`degraded-automatic`).
 - **Supervision:** systemd `Type=notify` with a 6 s watchdog (`SIGKILL`) and `Restart=on-failure`. The
-  watchdog is notified only by the poll loop, whose budget is 2 s. Every stop runs `--rescue 3`, and a
+  watchdog is notified only by the poll loop, after each cycle and after each sleep. A cycle's IO budget is
+  3 s; the GPU query has its own 1 s limit, so tach and the fan write keep at least 1 s even after a killed
+  query is reaped (at most 1 s). The worst cycle, 3 s plus one 1 s reap, leaves a 2 s watchdog margin
+  (`make test` measures it). Every stop runs `--rescue 3`, and a
   failure starts the independent `cmp-thermal-rescue.service`, which retries until the fans are back on
   BMC automatic or at a verified 100%.
 - **Clock pin:** a busy CMP gets `nvidia-smi -lgc clock_min,clock_max`. After `idle_s` idle it gets
@@ -137,7 +145,7 @@ in percent.
 | Key | Example | Bounds and meaning |
 | --- | --- | --- |
 | `dry_run` | 1 | 1 refuses all writes; 0 allows them when the gate file exists. |
-| `poll_s` / `stale_s` | 2 / 12 | Poll period 1–10 s. Telemetry older than `stale_s` (at most 20) is invalid. The watchdog must be at most `stale_s/2` and more than `2*poll_s`. |
+| `poll_s` / `stale_s` | 2 / 12 | Poll period 1–10 s. Telemetry older than `stale_s` (at most 20) is invalid. The watchdog must be at most `stale_s/2`, more than `2*poll_s` and at least twice the 3 s cycle budget. |
 | `hysteresis_c` / `slew_percent_s` | 2 / 2 | Falling-temperature hysteresis 0–10; duty slew 0–10 %/s. |
 | `floor_percent` | 40 | Lowest normal duty, 20–100. |
 | `core_limit` / `hbm_limit` | 85 / 95 | Full-duty limits, at most 85 / 95. |

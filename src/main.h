@@ -176,6 +176,11 @@ int main(int argc, char **argv)
 		double period = runtime.config.poll_s;
 		while (!stop_requested && monotonic_s() < started + period)
 			pause_ms(50);
+		/* Keep the sleep out of the next cycle's watchdog interval: that cycle alone may take
+		 * LOOP_BUDGET_S + CHILD_REAP_S. */
+		if (!stop_requested && notify_systemd("WATCHDOG=1"))
+			runtime_error(&runtime, ERROR_SUPERVISOR,
+				      "watchdog-notification-failed", true);
 	}
 	/* No bulk clock reset: jobs may still own CMPs. Only cooling is restored on process stop. */
 	if (writes_enabled && fan_lock >= 0) {

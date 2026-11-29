@@ -38,7 +38,12 @@ enum {
 	RETRY_BASE_MS = 20,
 	RETRY_JITTER_MS = 21
 };
-#define LOOP_BUDGET_S 2.0
+/* One poll's IO budget. The GPU read has its own limit; a killed child is reaped within CHILD_REAP_S, so tach and the
+ * fan write keep at least LOOP_BUDGET_S - GPU_READ_LIMIT_S - CHILD_REAP_S = 1 s. The worst cycle,
+ * LOOP_BUDGET_S + CHILD_REAP_S = 4 s, stays 2 s inside the unit's WatchdogSec=6 (tests/test_resilience.c). */
+#define LOOP_BUDGET_S 3.0
+#define GPU_READ_LIMIT_S 1.0
+#define CHILD_REAP_S 1.0
 static void stop_handler(int signal_number)
 {
 	(void)signal_number;
@@ -152,7 +157,7 @@ static int command(char *const arguments[], char *output, size_t capacity)
 	}
 	if (child > 0) {
 		kill(child, SIGKILL);
-		double reap_deadline = monotonic_s() + 1;
+		double reap_deadline = monotonic_s() + CHILD_REAP_S;
 		pid_t reaped;
 		while ((reaped = waitpid(child, &status, WNOHANG)) == 0 &&
 		       monotonic_s() < reap_deadline)
@@ -363,6 +368,8 @@ static int arm_recovery(void)
 	 * never clear on error. */
 	return close(descriptor);
 }
+enum { GPU_NO_ANSWER = -1, GPU_BAD_ANSWER = -2 };
+/* GPU_NO_ANSWER: the tool failed or timed out. GPU_BAD_ANSWER: it answered, but not with four valid CMP rows. */
 static int gpu_query(struct sample *sample)
 {
 	char output[TEXT_CAPACITY];
@@ -372,10 +379,9 @@ static int gpu_query(struct sample *sample)
 		"--format=csv,noheader,nounits", NULL
 	};
 	sample->timestamp = monotonic_s();
-	if (command(arguments, output, sizeof(output)) ||
-	    sample_parse(output, sample))
-		return -1;
-	return 0;
+	if (command(arguments, output, sizeof(output)))
+		return GPU_NO_ANSWER;
+	return sample_parse(output, sample) ? GPU_BAD_ANSWER : 0;
 }
 static int tach_query(struct sample *sample)
 {
@@ -499,7 +505,7 @@ static int notify_systemd(const char *message)
 static int poll_log(const struct config *config, const struct sample *sample,
 		    const int duty[CARD_COUNT], const int action[CARD_COUNT],
 		    bool quiet, const char *mode, bool gpu_valid,
-		    bool tach_valid, bool verified)
+		    bool tach_valid, bool verified, bool held)
 {
 	struct stat status;
 	if (!stat(config->log_path, &status) &&
@@ -554,7 +560,7 @@ static int poll_log(const struct config *config, const struct sample *sample,
 		else
 			fprintf(stream, "null}");
 	}
-	fprintf(stream, "]}\n");
+	fprintf(stream, "],\"held\":%s}\n", held ? "true" : "false");
 	int failed = ferror(stream);
 	if (fclose(stream))
 		failed = 1;

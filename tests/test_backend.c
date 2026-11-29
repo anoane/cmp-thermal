@@ -73,7 +73,10 @@ static int command(char *const arguments[], char *output, size_t capacity)
 }
 int main(void)
 {
-	char directory[] = "/tmp/cmp-thermal-unit-XXXXXX";
+	const char *base = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+	char directory[256];
+	snprintf(directory, sizeof(directory), "%s/cmp-thermal-unit-XXXXXX",
+		 base);
 	CHECK(mkdtemp(directory) != NULL);
 	snprintf(test_armed_path, sizeof(test_armed_path), "%s/armed",
 		 directory);

@@ -365,7 +365,10 @@ int main(int argc, char **argv)
 				 NULL };
 		return thermal_program_main(4, args);
 	}
-	char directory[] = "/tmp/cmp-thermal-resilience-XXXXXX";
+	const char *base = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+	char directory[256];
+	snprintf(directory, sizeof(directory),
+		 "%s/cmp-thermal-resilience-XXXXXX", base);
 	CHECK(mkdtemp(directory) != NULL);
 	setup(directory);
 	struct runtime runtime = fresh();

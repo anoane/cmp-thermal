@@ -6,6 +6,8 @@ LDLIBS = -lm
 ifdef GPU_LOCK_PATH
 CFLAGS += -DGPU_LOCK_PATH=\"$(GPU_LOCK_PATH)\"
 endif
+# Test fixtures go under TMPDIR (default /tmp), passed through sudo.
+TMPDIR ?= /tmp
 all: build/cmp-thermal build/test-control build/test-backend build/test-process build/test-resilience
 build:
 	mkdir -p build
@@ -15,9 +17,9 @@ build/test-control: tests/test_control.c src/control.c src/thermal.h | build
 	$(CC) $(CFLAGS) tests/test_control.c src/control.c -o $@ $(LDLIBS)
 test: all
 	./build/test-control
-	sudo -n ./build/test-backend
+	sudo -n env TMPDIR=$(TMPDIR) ./build/test-backend
 	./build/test-process
-	sudo -n ./build/test-resilience
+	sudo -n env TMPDIR=$(TMPDIR) ./build/test-resilience
 
 
 clean:

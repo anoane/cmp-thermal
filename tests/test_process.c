@@ -36,7 +36,10 @@ int main(int argc, char **argv)
 	CHECK(command(hang, output, sizeof(output)) != 0);
 	double elapsed = monotonic_s() - start;
 	CHECK(elapsed >= 2 && elapsed < 4);
-	char directory[] = "/tmp/cmp-thermal-timeout-XXXXXX";
+	const char *base = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+	char directory[256];
+	snprintf(directory, sizeof(directory), "%s/cmp-thermal-timeout-XXXXXX",
+		 base);
 	CHECK(mkdtemp(directory) != NULL);
 	snprintf(gpu_tool, sizeof(gpu_tool), "%s/hang", directory);
 	snprintf(ipmi_tool, sizeof(ipmi_tool), "%s/hang", directory);
